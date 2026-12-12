@@ -11,8 +11,9 @@
   h1 { margin:0; font-size:1.4rem; }
   .sub { margin:2px 0 10px; }
   .bar { display:flex; flex-wrap:wrap; gap:16px; align-items:center; padding:6px 8px; background:#eee; border:1px solid #ccc; }
-  .btn.primary { font-weight:bold; }
-  select { font:inherit; }
+  button, select, input { font:inherit; }
+  button { cursor:pointer; }
+  .primary { font-weight:bold; }
   .spacer { flex:1; }
   #status { color:#666; font-size:.85rem; }
   .how { margin:10px 0; padding-left:22px; font-size:.9rem; }
@@ -21,11 +22,20 @@
   .card img { display:block; width:100%; height:240px; object-fit:contain; background:#f4f4f4; }
   .body { padding-top:6px; display:flex; flex-direction:column; gap:2px; flex:1; }
   .title { font-weight:bold; overflow-wrap:anywhere; }
-  .by { color:#666; font-size:.85rem; }
-  .row { display:flex; align-items:center; justify-content:space-between; margin-top:auto; padding-top:4px; }
-  .votes { font-weight:bold; }
+  .by { color:#666; font-size:.85rem; overflow-wrap:anywhere; }
+  .row { display:flex; align-items:center; gap:6px; margin-top:auto; padding-top:4px; }
+  .votes { font-weight:bold; margin-right:auto; }
   .rank { color:#666; font-weight:normal; font-size:.85rem; margin-left:6px; }
+  .voted { font-weight:bold; }
+  .del { color:#b00; }
   .empty { color:#666; padding:30px 0; }
+  dialog { border:1px solid #999; padding:16px; width:min(420px, 90vw); }
+  dialog h2 { margin:0 0 10px; font-size:1.1rem; }
+  dialog label { display:block; margin-bottom:10px; }
+  dialog input[type=text] { display:block; width:100%; box-sizing:border-box; padding:4px; }
+  dialog .hint { color:#666; font-size:.85rem; }
+  dialog .actions { display:flex; gap:8px; justify-content:flex-end; align-items:center; }
+  #formError { color:#b00; margin-right:auto; font-size:.9rem; }
 </style>
 </head>
 <body>
@@ -33,7 +43,7 @@
   <h1>IBPSA-USA Wisconsin Chapter Meme Contest</h1>
   <p class="sub">Energy modeling memes, by energy modelers. Most 👍 wins.</p>
   <div class="bar">
-    <a class="btn primary" id="submit" href="#" target="_blank" rel="noopener">+ submit a meme</a>
+    <button class="primary" id="submit" type="button">+ submit a meme</button>
     <label>Sort
       <select id="sort">
         <option value="votes">Most votes</option>
@@ -44,34 +54,57 @@
     <span id="status"></span>
   </div>
   <ol class="how">
-    <li><b>Submit:</b> click “Submit a meme”, give it a title, drag your image into the box, and submit.</li>
-    <li><b>Vote:</b> click “Vote” on a meme and give it a 👍 on the page that opens. One vote per person per meme; vote for as many as you like.</li>
-    <li>Both need a free <a href="https://github.com/signup" target="_blank" rel="noopener">GitHub account</a>. New memes show up here within a minute.</li>
+    <li><b>Submit:</b> click “Submit a meme”, give it a title, choose your image, and submit. It shows up right away.</li>
+    <li><b>Vote:</b> click “Vote” on every meme you like. Click again to take your vote back.</li>
+    <li>No account needed. Please vote from one device only.</li>
   </ol>
 </header>
 <main>
   <div id="grid"></div>
 </main>
 
+<dialog id="dialog">
+  <form id="form">
+    <h2>Submit a meme</h2>
+    <label>Title
+      <input type="text" name="title" maxlength="120" required>
+    </label>
+    <label>Your name <span class="hint">(optional, shown with your meme)</span>
+      <input type="text" name="author" maxlength="60">
+    </label>
+    <label>Image <span class="hint">(JPEG, PNG, GIF or WebP; you can also paste one)</span>
+      <input type="file" name="image" accept="image/jpeg,image/png,image/gif,image/webp" required>
+    </label>
+    <div class="actions">
+      <span id="formError"></span>
+      <button type="button" id="cancel">Cancel</button>
+      <button type="submit" class="primary" id="send">Submit</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
-// Leave empty to auto-detect from the GitHub Pages URL (owner.github.io/repo).
-// Set to "owner/repo" if you use a custom domain.
-const REPO = "";
+// Address of the Cloudflare Worker (see README), without a trailing slash,
+// for example "https://ibpsa-meme-contest.your-name.workers.dev".
+const API = "https://ibpsa-meme-contest.ibpsa-meme-contest-worker.workers.dev";
 
-const repo = REPO || (() => {
-  const h = location.hostname;
-  if (!h.endsWith(".github.io")) return null;
-  const owner = h.split(".")[0];
-  return owner + "/" + (location.pathname.split("/")[1] || h);
-})();
+const local = ["localhost", "127.0.0.1"].includes(location.hostname) || location.protocol === "file:";
+const api = API || (local ? "http://localhost:8787" : "");
 
+const MAX_BYTES = 4_000_000;
 const grid = document.getElementById("grid");
 const statusEl = document.getElementById("status");
 const sortEl = document.getElementById("sort");
+const dialog = document.getElementById("dialog");
+const form = document.getElementById("form");
+const formError = document.getElementById("formError");
 let memes = [];
+let closed = false;
+let adminKey = location.hash === "#admin" ? prompt("Admin key") : null;
 
-if (repo) document.getElementById("submit").href = `https://github.com/${repo}/issues/new?template=meme.yml`;
-else statusEl.textContent = "Set REPO in index.html to enable submitting and voting.";
+// One random id per browser stands in for an account: one vote per meme per id.
+let voter = localStorage.getItem("voter");
+if (!voter) localStorage.setItem("voter", voter = crypto.randomUUID());
 
 function el(tag, props, ...kids) {
   const e = Object.assign(document.createElement(tag), props);
@@ -79,74 +112,136 @@ function el(tag, props, ...kids) {
   return e;
 }
 
+async function call(path, options) {
+  const r = await fetch(api + path, options);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "Something went wrong. Please try again.");
+  return data;
+}
+
 function render() {
   const list = [...memes].sort(sortEl.value === "new"
-    ? (a, b) => b.number - a.number
-    : (a, b) => b.votes - a.votes || a.number - b.number);
+    ? (a, b) => b.id - a.id
+    : (a, b) => b.votes - a.votes || a.id - b.id);
   grid.replaceChildren();
   if (!list.length) {
     grid.append(el("p", { className: "empty", textContent: "No memes yet. Be the first to submit one!" }));
     return;
   }
   list.forEach((m, i) => {
-    const issueUrl = repo ? `https://github.com/${repo}/issues/${m.number}` : "#";
-    const img = el("img", { src: m.image, alt: m.title, loading: "lazy" });
+    const src = api + m.image;
+    const row = el("div", { className: "row" },
+      el("span", { className: "votes", textContent: "👍 " + m.votes },
+        sortEl.value === "votes" ? el("span", { className: "rank", textContent: "#" + (i + 1) }) : ""));
+    if (!closed) row.append(el("button", {
+      type: "button", className: m.voted ? "voted" : "", textContent: m.voted ? "voted ✓" : "vote",
+      title: m.voted ? "Click to take your vote back" : "", onclick: () => vote(m),
+    }));
+    if (adminKey) row.append(el("button", { type: "button", className: "del", textContent: "delete", onclick: () => remove(m) }));
     grid.append(el("div", { className: "card" },
-      el("a", { className: "img", href: m.image, target: "_blank", rel: "noopener" }, img),
+      el("a", { href: src, target: "_blank", rel: "noopener" }, el("img", { src, alt: m.title, loading: "lazy" })),
       el("div", { className: "body" },
         el("div", { className: "title", textContent: m.title }),
         el("div", { className: "by", textContent: "by " + m.author }),
-        el("div", { className: "row" },
-          el("span", { className: "votes", textContent: "👍 " + m.votes },
-            sortEl.value === "votes" ? el("span", { className: "rank", textContent: "#" + (i + 1) }) : ""),
-          el("a", { className: "btn", href: issueUrl, target: "_blank", rel: "noopener", textContent: "vote" })))));
+        row)));
   });
 }
 
-// Same parsing as scripts/sync.mjs, for memes submitted since the last sync.
-function fromIssue(issue) {
-  const body = issue.body || "";
-  const m = body.match(/!\[[^\]]*\]\((https:\/\/[^\s)]+)\)|<img[^>]+src="(https:\/\/[^"]+)"/);
-  if (!m) return null;
-  const name = (body.match(/### Your name[^\n]*\n+([^\n]+)/) || [])[1];
-  return {
-    number: issue.number,
-    title: issue.title.replace(/^\s*\[meme\]\s*/i, "") || "Untitled",
-    author: name && name.trim() !== "_No response_" ? name.trim() : issue.user.login,
-    image: m[1] || m[2],
-    votes: issue.reactions ? issue.reactions["+1"] : 0,
-  };
+function showCount() {
+  statusEl.textContent = `${memes.length} meme${memes.length === 1 ? "" : "s"}` + (closed ? " · contest closed" : "");
 }
 
 async function load() {
-  // 1. Snapshot kept in the repo by the sync workflow (always available).
+  if (!api) { statusEl.textContent = "Set API in index.html to turn on the gallery."; render(); return; }
   try {
-    const r = await fetch("memes.json?t=" + Date.now());
-    if (r.ok) memes = await r.json();
-  } catch {}
-  render();
-
-  // 2. Live vote counts from GitHub (may be rate limited; snapshot is the fallback).
-  if (!repo) return;
-  try {
-    const r = await fetch(`https://api.github.com/repos/${repo}/issues?labels=meme&state=open&per_page=100`,
-      { headers: { Accept: "application/vnd.github+json" } });
-    if (!r.ok) throw new Error(r.status);
-    const issues = (await r.json()).filter(i => !i.pull_request);
-    const known = new Map(memes.map(m => [m.number, m]));
-    const open = new Set(issues.map(i => i.number));
-    for (const issue of issues) {
-      const m = known.get(issue.number);
-      if (m) m.votes = issue.reactions["+1"];
-      else { const fresh = fromIssue(issue); if (fresh) memes.push(fresh); }
-    }
-    if (issues.length < 100) memes = memes.filter(m => open.has(m.number));
-    statusEl.textContent = `${memes.length} memes · live votes`;
-    render();
+    const data = await call("/memes?voter=" + voter);
+    memes = data.memes;
+    closed = data.closed;
+    document.getElementById("submit").disabled = closed;
+    showCount();
   } catch {
-    statusEl.textContent = `${memes.length} memes · votes update every ~10 min`;
+    statusEl.textContent = "Could not load the memes. Please refresh.";
   }
+  render();
 }
+
+async function vote(m) {
+  const on = !m.voted;
+  // Show the change at once, then settle on what the server says.
+  m.voted = on; m.votes += on ? 1 : -1; render();
+  try {
+    Object.assign(m, await call(`/memes/${m.id}/vote`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voter, on }),
+    }));
+  } catch (e) {
+    m.voted = !on; m.votes += on ? -1 : 1;
+    alert(e.message);
+  }
+  render();
+}
+
+async function remove(m) {
+  if (!confirm(`Delete “${m.title}”? This cannot be undone.`)) return;
+  try {
+    await call(`/memes/${m.id}`, { method: "DELETE", headers: { Authorization: "Bearer " + adminKey } });
+    memes = memes.filter(x => x !== m);
+    showCount(); render();
+  } catch (e) { alert(e.message); }
+}
+
+// Phone photos are far bigger than a meme needs: scale down to 1600px and re-encode.
+// GIFs go up untouched so they keep their animation.
+async function shrink(file) {
+  if (file.type === "image/gif") return file;
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { return file; }
+  const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  if (scale === 1 && file.size <= 1_000_000) return file;
+  const canvas = el("canvas", { width: Math.round(bmp.width * scale), height: Math.round(bmp.height * scale) });
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  return await new Promise(done => canvas.toBlob(done, "image/jpeg", 0.85)) || file;
+}
+
+document.getElementById("submit").addEventListener("click", () => {
+  formError.textContent = "";
+  dialog.showModal();
+});
+document.getElementById("cancel").addEventListener("click", () => dialog.close());
+dialog.addEventListener("paste", e => {
+  const files = e.clipboardData && e.clipboardData.files;
+  if (files && files.length && files[0].type.startsWith("image/")) {
+    form.image.files = files;
+    e.preventDefault();
+  }
+});
+
+form.addEventListener("submit", async e => {
+  e.preventDefault();
+  const send = document.getElementById("send");
+  formError.textContent = "";
+  send.disabled = true;
+  send.textContent = "Uploading…";
+  try {
+    const blob = await shrink(form.image.files[0]);
+    if (blob.size > MAX_BYTES) throw new Error("Image is too large (max 4 MB).");
+    const data = new FormData();
+    data.append("title", form.title.value);
+    data.append("author", form.author.value);
+    data.append("image", blob, "meme");
+    memes.push(await call("/memes", { method: "POST", body: data }));
+    form.reset();
+    dialog.close();
+    sortEl.value = "new";
+    showCount(); render();
+  } catch (err) {
+    formError.textContent = err.message;
+  }
+  send.disabled = false;
+  send.textContent = "Submit";
+});
 
 sortEl.addEventListener("change", render);
 load();

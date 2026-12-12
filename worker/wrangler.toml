@@ -1,0 +1,12 @@
+name = "ibpsa-meme-contest"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# Set to "true" and redeploy to stop new memes and votes (the gallery stays visible).
+CLOSED = "false"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "meme-contest"
+database_id = "3678d7c1-99ab-414a-a2fb-aaeda699aecb"
